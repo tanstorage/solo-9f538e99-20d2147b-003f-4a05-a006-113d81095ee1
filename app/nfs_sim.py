@@ -4,7 +4,6 @@ NFSv3 READDIRPLUS 本地演练核心引擎（仅使用 Python 标准库）。
 本模块不是真正的 NFS 线协议服务（不监听 2049 端口、不实现 RPC/XDR），
 而是把 RFC 1813 中 READDIRPLUS / LOOKUP / READ 的关键语义做成可通过
 Flask HTTP API 驱动的本地演练模型，便于备份程序分批扫描共享目录的场景复现。
-
 语义映射
 --------
 1. 导出目录 export_dir 是磁盘上的真实目录；a/b/c/d 是其中的真实文件。
@@ -24,6 +23,25 @@ Flask HTTP API 驱动的本地演练模型，便于备份程序分批扫描共�
      把整版排序目录（名字/cookie/句柄/属性）冻结进快照；同一扫描的所有分页
      都取自这一版目录，目录后续变化不影响旧游标，保证“一次成功的扫描只取自
      同一版目录”。快照仅保存在进程内存（单 worker 部署），重启即失效 -> BAD_COOKIE。
+4. 大文件覆盖写入的并发模型（WRITE 优化）：
+   - 覆盖写不再在持有全局锁期间完成全部 I/O，而是拆成
+     start_write / continue_write / cancel_write 的“分段写会话”。
+     start 先截断并写完首段，会话进入 paused；continue 每次只写一段
+     （默认 256B）后再次 paused，直到写完最后一段 -> done。
+   - 每段写入只在真正写磁盘的瞬间持有会话自己的写锁；全局 RLock 仅保护
+     会话登记表/代际号等内存元数据且很快释放。因此某文件暂停写入期间，
+     其他文件的 READ / WRITE 都能立即完成。
+   - 同一文件同时只允许一个覆盖写会话：第二次 start / 旧的一次性 WRITE
+     返回 HTTP 409 + NFS3ERR_JUKEBOX(10008)（文件忙），保证同一文件的
+     覆盖写入逐次生效、不交叉。
+   - READ 命中在写文件时二选一：on_write=wait（默认）等写完再读；
+     on_write=snapshot 直接返回会话开始时冻结的写前正文与写前属性，
+     支持 offset/count 范围读取。
+   - RENAME / reset 若源或目标（或被清空对象）正处于写入中：on_conflict=busy
+     立即报 NFS3ERR_JUKEBOX 且目录原样不动；on_conflict=wait 等会话结束
+     再执行。CREATE 落在在写文件名上同样报忙。
+   - 覆盖写采用 O_TRUNC 原地写，inode/句柄不变；写完后旧句柄 READ 解析到
+     同一 inode 并读到新正文。
 """
 
 from __future__ import annotations
@@ -59,7 +77,13 @@ NFS3ERR_NOTEMPTY = 66
 NFS3ERR_STALE = 70
 NFS3ERR_BADHANDLE = 10001
 NFS3ERR_BAD_COOKIE = 10003
-NFS3ERR_NOTSUPP = 10008
+# RFC 1813: NFS3ERR_NOTSUPP=10006, NFS3ERR_TOOSMALL=10007, NFS3ERR_JUKEBOX=10008。
+# 历史版本本演练曾把 10008 误标为 NOTSUPP；现按 RFC 修正，并保留 NOTSUPP_LEGACY_CODE
+# 别名，状态名表里两个码都给出，避免旧调用方语义断裂。
+NFS3ERR_NOTSUPP = 10006
+NFS3ERR_TOOSMALL = 10007
+NFS3ERR_JUKEBOX = 10008
+NOTSUPP_LEGACY_CODE = 10008
 
 NFS_STATUS_NAME: dict[int, str] = {
     NFS3_OK: "NFS3_OK",
@@ -77,11 +101,34 @@ NFS_STATUS_NAME: dict[int, str] = {
     NFS3ERR_BADHANDLE: "NFS3ERR_BADHANDLE",
     NFS3ERR_BAD_COOKIE: "NFS3ERR_BAD_COOKIE",
     NFS3ERR_NOTSUPP: "NFS3ERR_NOTSUPP",
+    NFS3ERR_TOOSMALL: "NFS3ERR_TOOSMALL",
+    NFS3ERR_JUKEBOX: "NFS3ERR_JUKEBOX",
 }
 
 # ---------------------------------------------------------------------------
 # 演练场景的标准参数（网页预填与 scripts/run_scenario.py 共用同一事实来源）
 # ---------------------------------------------------------------------------
+# ---- 分段覆盖写（WRITE 优化）相关常量 ----
+DEFAULT_WRITE_CHUNK = 256          # start/continue 每段写入的默认字节数
+MIN_WRITE_CHUNK = 1
+MAX_WRITE_CHUNK = 1024 * 1024      # 单段上限 1MiB
+DEFAULT_READ_WAIT_TIMEOUT = 30.0   # READ on_write=wait 的默认最长等待秒数
+MAX_READ_WAIT_TIMEOUT = 120.0
+MAX_FINISHED_SESSIONS = 20         # 已结束会话在内存中保留的摘要条数
+MAX_WRITE_BYTES = 4 * 1024 * 1024  # 单次覆盖写会话可接受的总载荷上限
+
+# 写会话状态
+WS_PAUSED = "paused"       # 首段/某段已落盘，等待 continue（对外可见的暂停点）
+WS_WRITING = "writing"     # 正在写一段（极短，仅在 I/O 瞬间）
+WS_DONE = "done"           # 全部写完，fd 已关闭
+WS_CANCELLED = "cancelled"  # 已取消，写前正文已回滚
+
+# READ 命中在写文件时的策略 / RENAME、reset 与在写文件冲突时的策略
+ON_WRITE_WAIT = "wait"
+ON_WRITE_SNAPSHOT = "snapshot"
+ON_CONFLICT_BUSY = "busy"
+ON_CONFLICT_WAIT = "wait"
+
 SCENARIO: dict[str, Any] = {
     "files": ["a", "b", "c", "d"],
     "page_size": 2,
@@ -96,6 +143,21 @@ SCENARIO: dict[str, Any] = {
     ),
     "old_b_marker": "B-ORIGINAL-MARKER-旧句柄-7f3a9c",
     "new_b_marker": "B-NEW-MARKER-新名复用-2c8e1d",
+    # WRITE 优化演练：覆盖 a 的大段正文（约 700+ 字节，按 256B/段至少 3 段，
+    # 制造 start 后 paused、再多次 continue 的可观察暂停点）。
+    "write_target": "a",
+    "write_chunk_size": DEFAULT_WRITE_CHUNK,
+    "write_demo_content": (
+        "WRITE-DEMO-MARKER-分段覆盖-6f2b91\n"
+        "第 1 段（首段）：覆盖写开始时服务端先截断原文件并写入本段，随后会话暂停；\n"
+        "第 2 段：点“继续写入”后落盘，会话再次暂停，暂停期间其他文件可正常读写；\n"
+        "第 3 段：再次继续；若还有余下内容则继续分段，直到最后一段写完会话结束。\n"
+        "整个过程原地覆盖（O_TRUNC 后写同一个 inode），fileid/文件句柄保持不变，\n"
+        "目录项与目录代际均不变；写完之后，写入前拿到的旧句柄 READ 到的是本新正文。\n"
+        "并发约束：同一文件同时只允许一个覆盖写会话，后来的 WRITE 返回文件忙；\n"
+        "其他文件的 READ/WRITE 不等待本会话；对本文件的 READ 可等写完或读写前快照；\n"
+        "RENAME/reset 涉及在写文件时要么排队等待，要么报忙并保持目录原状。\n"
+    ),
 }
 
 FH_MAGIC = b"NFS3SIM1"  # 8 bytes
@@ -238,6 +300,39 @@ class Snapshot:
     scan_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
 
+@dataclass
+class WriteSession:
+    """一次分段覆盖写会话（同一 inode 原地 O_TRUNC 覆盖）。
+
+    - ``payload`` 保存待写的完整新正文；``pos`` 是已落盘字节数；
+    - ``old_data`` / ``old_attr`` 是会话开始时冻结的写前正文与属性，
+      供 on_write=snapshot 的 READ 和 cancel 回滚使用；
+    - ``io_lock`` 是会话自己的写锁，只在写一段 / 回滚的磁盘 I/O 瞬间持有，
+      与引擎全局 ``lock`` 分开，避免暂停期间阻塞其他文件的操作；
+    - ``done`` 是 threading.Event：wait 型 READ / rename / reset 在它上面等。
+    """
+
+    session_id: str
+    name: str
+    path: str
+    payload: bytes
+    chunk_size: int
+    pos: int = 0
+    state: str = WS_WRITING
+    old_data: bytes = b""
+    old_attr: dict[str, Any] = field(default_factory=dict)
+    old_size: int = 0
+    fileid: int = 0
+    fh: str = ""
+    created_at: str = field(default_factory=now_iso)
+    io_lock: threading.Lock = field(default_factory=threading.Lock)
+    done: threading.Event = field(default_factory=threading.Event)
+    fd: Any = None
+    finished_at: str | None = None
+    cancel_reason: str | None = None
+    error: str | None = None
+
+
 class NfsSim:
     """演练引擎：持有真实导出目录、目录代际、游标快照与事件日志。"""
 
@@ -267,6 +362,10 @@ class NfsSim:
         self.snapshots: dict[int, Snapshot] = {}
         self.snap_seq = 0
         self.events: deque[dict[str, Any]] = deque(maxlen=120)
+
+        # 分段覆盖写：name -> 活动 WriteSession；finished 保留已结束会话摘要供 UI 展示
+        self.write_sessions: dict[str, WriteSession] = {}
+        self.finished_writes: deque[WriteSession] = deque(maxlen=MAX_FINISHED_SESSIONS)
 
         # 首次启动：导出目录为空则播种 a/b/c/d；并让代际号离开 0。
         if not any(self.export_dir.iterdir()):
@@ -329,11 +428,24 @@ class NfsSim:
             "scenario": SCENARIO,
             "nfs_status": {str(k): v for k, v in NFS_STATUS_NAME.items()},
             "verifier_format": "8 字节 opaque，hex 传输；tag=00 代际令牌，tag=10 快照令牌",
+            "write": {
+                "chunk_size_default": DEFAULT_WRITE_CHUNK,
+                "chunk_size_max": MAX_WRITE_CHUNK,
+                "read_wait_timeout_default": DEFAULT_READ_WAIT_TIMEOUT,
+                "read_modes": [ON_WRITE_WAIT, ON_WRITE_SNAPSHOT],
+                "conflict_modes": [ON_CONFLICT_BUSY, ON_CONFLICT_WAIT],
+                "busy_status": NFS3ERR_JUKEBOX,
+                "busy_status_name": NFS_STATUS_NAME[NFS3ERR_JUKEBOX],
+                "note": "覆盖写分段会话：start 写首段后 paused，continue 逐段续写；"
+                        "同文件同时只允许一个会话，冲突返回 NFS3ERR_JUKEBOX(10008)",
+            },
         }
 
     def state_snapshot(self) -> dict[str, Any]:
         with self.lock:
             root_st = self._root_stat()
+            entries = self._live_entries()
+            self._annotate_write_state(entries)
             return {
                 "ok": True,
                 "export_dir": str(self.export_dir),
@@ -341,7 +453,19 @@ class NfsSim:
                 "current_cookieverf": generation_verifier(self.dir_version),
                 "root_fh": encode_fh(root_st.st_dev, root_st.st_ino),
                 "root_fileid": root_st.st_ino,
-                "entries": self._live_entries(),
+                "entries": entries,
+                "write_sessions": [self._session_view(ws) for ws in self.write_sessions.values()],
+                "recent_writes": [
+                    {
+                        "session_id": ws.session_id,
+                        "name": ws.name,
+                        "state": ws.state,
+                        "bytes_total": len(ws.payload),
+                        "finished_at": ws.finished_at,
+                        "cancel_reason": ws.cancel_reason,
+                    }
+                    for ws in reversed(self.finished_writes)
+                ],
                 "snapshots": [
                     {
                         "seq": s.seq,
@@ -402,6 +526,19 @@ class NfsSim:
                 continue
             entries.append(self._entry_dict(name, i + 1, st))
         return entries
+
+    def _annotate_write_state(self, entries: list[dict[str, Any]]) -> None:
+        """就地给目录项附加活动写会话标记（调用方须持有 self.lock）。"""
+        for e in entries:
+            ws = self.write_sessions.get(e["name"])
+            if ws is None:
+                continue
+            e["write_in_progress"] = True
+            e["write_state"] = ws.state
+            e["write_session_id"] = ws.session_id
+            e["write_bytes_done"] = ws.pos
+            e["write_bytes_total"] = len(ws.payload)
+            e["write_pre_size"] = ws.old_size
 
     def _find_name_by_inode(self, dev: int, ino: int) -> str | None:
         for name in sorted(os.listdir(self.export_dir)):
@@ -494,6 +631,7 @@ class NfsSim:
                     "目录在分页之间发生了变更，旧游标失效，客户端应从 cookie=0 重新扫描",
                 )
             entries = self._live_entries()
+            self._annotate_write_state(entries)
             return self._build_page(
                 entries=entries,
                 cookie=cookie_int,
@@ -510,6 +648,7 @@ class NfsSim:
 
     def _start_generation_scan(self, root_fh: str, ps: int, dircount, maxcount) -> dict[str, Any]:
         entries = self._live_entries()
+        self._annotate_write_state(entries)
         result = self._build_page(
             entries=entries,
             cookie=0,
@@ -661,8 +800,31 @@ class NfsSim:
             }
 
     def read_by_fh(
-        self, fh_hex: str, offset: int = 0, count: int | None = None
+        self,
+        fh_hex: str,
+        offset: int = 0,
+        count: int | None = None,
+        on_write: str = ON_WRITE_WAIT,
+        wait_timeout: float | None = None,
     ) -> dict[str, Any]:
+        """凭句柄 READ。
+
+        on_write:
+          - wait     命中在写文件时等其写完（或 wait_timeout 超时 -> JUKEBOX），再读磁盘新正文；
+          - snapshot 不等，直接返回会话开始时冻结的写前正文（同样支持 offset/count 范围）。
+        其他文件没有活动写会话，本方法不等待、不被任何文件的暂停写入阻塞。
+        """
+        if count is None:
+            count = MAX_READ_BYTES
+        count = max(0, min(int(count), MAX_READ_BYTES))
+        offset = max(0, int(offset))
+        mode = (on_write or ON_WRITE_WAIT).strip().lower()
+        if mode not in (ON_WRITE_WAIT, ON_WRITE_SNAPSHOT):
+            raise SimHttpError(400, f"on_write 只能是 {ON_WRITE_WAIT!r} 或 {ON_WRITE_SNAPSHOT!r}", NFS3ERR_INVAL)
+        timeout = DEFAULT_READ_WAIT_TIMEOUT if wait_timeout is None else max(0.0, float(wait_timeout))
+        timeout = min(timeout, MAX_READ_WAIT_TIMEOUT)
+
+        # 1) 全局锁只用于句柄解析、定位名字与活动会话（很快释放，不做磁盘 I/O）
         with self.lock:
             dev, ino = decode_fh(fh_hex)
             current_name = self._find_name_by_inode(dev, ino)
@@ -672,52 +834,429 @@ class NfsSim:
                     f"句柄 (dev={dev}, ino={ino}) 对应的 inode 已不在导出目录中（可能已被删除）-> NFS3ERR_STALE",
                 )
             path = self._path_for(current_name)
-            st = os.stat(path)
-            if count is None:
-                count = MAX_READ_BYTES
-            count = max(0, min(int(count), MAX_READ_BYTES))
-            offset = max(0, int(offset))
-            with open(path, "rb") as fh:
-                fh.seek(offset)
-                data = fh.read(count)
-            full_size = st.st_size
-            eof = offset + len(data) >= full_size
-            try:
-                text = data.decode("utf-8")
-                text_utf8 = text
-            except UnicodeDecodeError:
-                text_utf8 = None
-            return {
-                "status": NFS3_OK,
-                "status_name": NFS_STATUS_NAME[NFS3_OK],
-                "procedure": "READ",
-                "fh": fh_hex,
-                "resolved_name": current_name,
-                "handle_preserved": True,
-                "fileid": st.st_ino,
-                "offset": offset,
-                "bytes_read": len(data),
-                "count_requested": count,
-                "size": full_size,
-                "eof": eof,
-                "data_b64": base64.b64encode(data).decode("ascii"),
-                "text_utf8": text_utf8,
-                "attributes": _attr_dict(st),
-                "note": (
-                    f"句柄解析到当前目录名 {current_name!r}（inode {st.st_ino} 未变）；"
-                    "rename 只改目录项，故旧句柄读到的是原 inode 正文"
-                ),
-            }
+            ws = self.write_sessions.get(current_name)
+            # 快照模式：直接从冻结的写前内容取范围，完全不等待
+            if ws is not None and mode == ON_WRITE_SNAPSHOT:
+                return self._read_from_snapshot(ws, fh_hex, offset, count)
+
+        # 2) wait 模式：若目标正在写，在会话 Event 上等待（不持有全局锁，
+        #    等待期间其他文件的 READ/WRITE 照常进行）
+        waited = False
+        if ws is not None and mode == ON_WRITE_WAIT:
+            waited = not ws.done.wait(timeout) if timeout > 0 else not ws.done.is_set()
+            if waited:
+                raise NfsError(
+                    NFS3ERR_JUKEBOX,
+                    f"文件 {current_name!r} 正在覆盖写入且 {timeout:g}s 内未写完 -> "
+                    "NFS3ERR_JUKEBOX(10008)；可改用 on_write=snapshot 立刻读写前内容",
+                )
+
+        # 3) 磁盘读取在全局锁之外完成（其他文件的写会话不会因此被阻塞）
+        return self._read_disk(path, fh_hex, current_name, offset, count, waited=waited)
+
+    def _read_from_snapshot(self, ws: WriteSession, fh_hex: str, offset: int, count: int) -> dict[str, Any]:
+        """从写会话冻结的写前正文按范围读取，属性也返回写前快照。"""
+        data = ws.old_data[offset : offset + count]
+        full_size = ws.old_size
+        eof = offset + len(data) >= full_size
+        try:
+            text_utf8 = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text_utf8 = None
+        attr = dict(ws.old_attr)
+        return {
+            "status": NFS3_OK,
+            "status_name": NFS_STATUS_NAME[NFS3_OK],
+            "procedure": "READ",
+            "fh": fh_hex,
+            "resolved_name": ws.name,
+            "handle_preserved": True,
+            "fileid": ws.fileid,
+            "offset": offset,
+            "bytes_read": len(data),
+            "count_requested": count,
+            "size": full_size,
+            "eof": eof,
+            "data_b64": base64.b64encode(data).decode("ascii"),
+            "text_utf8": text_utf8,
+            "attributes": attr,
+            "write_in_progress": True,
+            "write_session_id": ws.session_id,
+            "write_state": ws.state,
+            "content_view": "pre-write-snapshot",
+            "note": (
+                f"文件 {ws.name!r} 正在分段覆盖写入（会话 {ws.session_id}，已写 {ws.pos}/{len(ws.payload)} B）；"
+                "on_write=snapshot：本次 READ 不等待，返回会话开始时冻结的写前正文与写前属性"
+            ),
+        }
+
+    def _read_disk(
+        self, path: Path, fh_hex: str, current_name: str, offset: int, count: int, waited: bool = False
+    ) -> dict[str, Any]:
+        st = os.stat(path)
+        with open(path, "rb") as fh:
+            fh.seek(offset)
+            data = fh.read(count)
+        full_size = st.st_size
+        eof = offset + len(data) >= full_size
+        try:
+            text_utf8 = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text_utf8 = None
+        note = (
+            f"句柄解析到当前目录名 {current_name!r}（inode {st.st_ino} 未变）；"
+            "rename 只改目录项，故旧句柄读到的是原 inode 正文"
+        )
+        if waited:
+            note = f"已等待 {current_name!r} 的覆盖写完成后再读；" + note
+        return {
+            "status": NFS3_OK,
+            "status_name": NFS_STATUS_NAME[NFS3_OK],
+            "procedure": "READ",
+            "fh": fh_hex,
+            "resolved_name": current_name,
+            "handle_preserved": True,
+            "fileid": st.st_ino,
+            "offset": offset,
+            "bytes_read": len(data),
+            "count_requested": count,
+            "size": full_size,
+            "eof": eof,
+            "data_b64": base64.b64encode(data).decode("ascii"),
+            "text_utf8": text_utf8,
+            "attributes": _attr_dict(st),
+            "note": note,
+        }
 
     # ------------------------------------------------------------- mutations
-    def rename(self, src: str, dst: str, overwrite: bool = False) -> dict[str, Any]:
+    # ---- 分段覆盖写会话（WRITE 优化） -----------------------------------
+    def _session_view(self, ws: WriteSession) -> dict[str, Any]:
+        return {
+            "session_id": ws.session_id,
+            "name": ws.name,
+            "state": ws.state,
+            "chunk_size": ws.chunk_size,
+            "bytes_done": ws.pos,
+            "bytes_total": len(ws.payload),
+            "remaining": len(ws.payload) - ws.pos,
+            "pre_size": ws.old_size,
+            "fileid": ws.fileid,
+            "fh": ws.fh,
+            "created_at": ws.created_at,
+            "finished_at": ws.finished_at,
+            "cancel_reason": ws.cancel_reason,
+            "error": ws.error,
+        }
+
+    def _busy(self, what: str, name: str) -> SimHttpError:
+        return SimHttpError(
+            409,
+            f"{what} 与文件 {name!r} 上正在进行的覆盖写冲突 -> NFS3ERR_JUKEBOX(10008) 文件忙；"
+            "可等其写完后重试（on_conflict=wait），目录保持原状",
+            NFS3ERR_JUKEBOX,
+        )
+
+    def _wait_sessions(self, names: list[str], timeout: float | None = None) -> None:
+        """在不持有全局锁的前提下等待指定名字上的活动写会话结束。"""
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        for name in names:
+            with self.lock:
+                ws = self.write_sessions.get(name)
+            if ws is None:
+                continue
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            ok = ws.done.wait(remaining)
+            if not ok:
+                raise self._busy("等待超时", name)
+
+    def _write_one_chunk_locked(self, ws: WriteSession) -> int:
+        """把 ws.payload 的下一段写入磁盘。调用方须持有 self.lock（仅登记元数据），
+        磁盘 I/O 在 ws.io_lock 下进行，且不与全局锁形成嵌套等待（io_lock 只在
+        短临界区内获取，其他路径不会反向持锁）。返回本次写入字节数。"""
+        ws.state = WS_WRITING
+        chunk = ws.payload[ws.pos : ws.pos + ws.chunk_size]
+        try:
+            with ws.io_lock:
+                ws.fd.write(chunk)
+                ws.fd.flush()
+                os.fsync(ws.fd.fileno())
+        except OSError as exc:
+            ws.error = str(exc)
+            raise SimHttpError(500, f"写入 {ws.name!r} 失败: {exc}", NFS3ERR_IO) from exc
+        ws.pos += len(chunk)
+        return len(chunk)
+
+    def _finalize_session_locked(self, ws: WriteSession) -> None:
+        """全部段落写完：落盘关闭、移出活动表、置位 Event、记事件。"""
+        with ws.io_lock:
+            ws.fd.flush()
+            os.fsync(ws.fd.fileno())
+            ws.fd.close()
+        ws.fd = None
+        ws.state = WS_DONE
+        ws.finished_at = now_iso()
+        ws.done.set()
+        self.write_sessions.pop(ws.name, None)
+        self.finished_writes.append(ws)
+        st = os.stat(self._path_for(ws.name))
+        self._append_event(
+            "write",
+            f"覆盖写会话 {ws.session_id[:8]} 完成：{ws.name}（{st.st_size} 字节，inode {st.st_ino} 不变）",
+            {"session_id": ws.session_id, "name": ws.name, "size": st.st_size, "fileid": st.st_ino},
+        )
+
+    def _cancel_session_locked(self, ws: WriteSession, reason: str) -> None:
+        """取消会话：把写前正文回滚到同一 inode，再关闭清理。"""
+        try:
+            with ws.io_lock:
+                ws.fd.seek(0)
+                ws.fd.truncate(0)
+                ws.fd.write(ws.old_data)
+                ws.fd.flush()
+                os.fsync(ws.fd.fileno())
+                ws.fd.close()
+        except OSError as exc:  # pragma: no cover - 磁盘故障分支
+            ws.error = str(exc)
+        ws.fd = None
+        ws.state = WS_CANCELLED
+        ws.cancel_reason = reason
+        ws.finished_at = now_iso()
+        ws.done.set()
+        self.write_sessions.pop(ws.name, None)
+        self.finished_writes.append(ws)
+        self._append_event(
+            "write",
+            f"覆盖写会话 {ws.session_id[:8]} 已取消并回滚 {ws.name}（恢复写前 {ws.old_size} 字节）",
+            {"session_id": ws.session_id, "name": ws.name, "reason": reason},
+        )
+
+    def start_write(
+        self, name: str, content: str | bytes, chunk_size: int | None = None, auto_finish: bool = False
+    ) -> dict[str, Any]:
+        """开始一次覆盖写：校验 -> 冻结写前正文/属性 -> O_TRUNC 原地截断 ->
+        写完首段 -> paused（若内容一段能装下则直接 done）。"""
+        name = self._validate_name(name)
+        path = self._path_for(name)
+        data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+        if len(data) > MAX_WRITE_BYTES:
+            raise SimHttpError(
+                413, f"写入载荷 {len(data)} B 超过单次上限 {MAX_WRITE_BYTES} B", NFS3ERR_INVAL
+            )
+        cs = int(chunk_size or DEFAULT_WRITE_CHUNK)
+        cs = max(MIN_WRITE_CHUNK, min(cs, MAX_WRITE_CHUNK))
+
         with self.lock:
-            src = self._validate_name(src)
-            dst = self._validate_name(dst)
+            if not path.exists() and not path.is_symlink():
+                raise SimHttpError(404, f"写入目标 {name!r} 不存在（新建请用 create）", NFS3ERR_NOENT)
+            existing = self.write_sessions.get(name)
+            if existing is not None:
+                raise self._busy("开始覆盖写", name)
+            old_st = os.stat(path)
+            with open(path, "rb") as ro:
+                old_data = ro.read()
+            session_id = uuid.uuid4().hex
+            fd = open(path, "r+b")
+            fd.truncate(0)
+            ws = WriteSession(
+                session_id=session_id,
+                name=name,
+                path=str(path),
+                payload=data,
+                chunk_size=cs,
+                old_data=old_data,
+                old_attr=_attr_dict(old_st),
+                old_size=old_st.st_size,
+                fileid=old_st.st_ino,
+                fh=encode_fh(old_st.st_dev, old_st.st_ino),
+                fd=fd,
+            )
+            self.write_sessions[name] = ws
+            self._append_event(
+                "write",
+                f"覆盖写会话 {session_id[:8]} 开始：{name}（写前 {ws.old_size} B -> 新 {len(data)} B，"
+                f"每段 {cs} B，共 {max(1, (len(data) + cs - 1) // cs)} 段；inode {ws.fileid} 不变）",
+                {"session_id": session_id, "name": name, "chunk_size": cs, "bytes_total": len(data)},
+            )
+            first_n = self._write_one_chunk_locked(ws)
+            if ws.pos >= len(ws.payload):
+                self._finalize_session_locked(ws)
+                result_state = WS_DONE
+            else:
+                ws.state = WS_PAUSED
+                result_state = WS_PAUSED
+            view = self._session_view(ws)
+            st = os.stat(path)
+            entry = self._entry_dict(name, None, st)
+            entry["write_state"] = result_state
+            return {
+                "ok": True,
+                "op": "WRITE_START",
+                "name": name,
+                "session_id": session_id,
+                "state": result_state,
+                "first_chunk_bytes": first_n,
+                "session": view,
+                "entry": entry,
+                "dir_version": self.dir_version,
+                "message": self._write_message(ws, result_state, first_n),
+            }
+
+    @staticmethod
+    def _write_message(ws: WriteSession, state: str, n: int) -> str:
+        total = len(ws.payload)
+        if state == WS_DONE:
+            return (f"覆盖写入完成：{ws.name} 共 {total} 字节（一段装下，会话 {ws.session_id[:8]} 已结束）；"
+                    "inode/句柄与目录代际均不变")
+        return (f"首段 {n} 字节已落盘，覆盖写暂停（{ws.pos}/{total} B）；"
+                f"会话 {ws.session_id[:8]} 状态 paused，点继续写下一段，暂停期间其他文件可正常读写")
+
+    def continue_write(self, session_id: str | None = None, name: str | None = None) -> dict[str, Any]:
+        """续写一段；写完最后一段则结束会话。"""
+        with self.lock:
+            ws = self._resolve_session_locked(session_id, name)
+            if ws.state == WS_DONE:
+                return self._continue_response(ws, 0, already="会话已结束")
+            n = self._write_one_chunk_locked(ws)
+            if ws.pos >= len(ws.payload):
+                self._finalize_session_locked(ws)
+                state = WS_DONE
+            else:
+                ws.state = WS_PAUSED
+                state = WS_PAUSED
+            st = os.stat(self._path_for(ws.name))
+            entry = self._entry_dict(ws.name, None, st)
+            entry["write_state"] = state
+            return self._continue_response(ws, n, entry=entry, state=state)
+
+    def _continue_response(
+        self, ws: WriteSession, n: int, already: str | None = None,
+        entry: dict[str, Any] | None = None, state: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "op": "WRITE_CONTINUE",
+            "name": ws.name,
+            "session_id": ws.session_id,
+            "state": state or ws.state,
+            "chunk_bytes": n,
+            "session": self._session_view(ws),
+            "entry": entry,
+            "dir_version": self.dir_version,
+            "message": already or (
+                f"本段 {n} 字节已落盘（{ws.pos}/{len(ws.payload)} B）；"
+                + ("全部写完，会话结束，旧句柄现在可读到新正文"
+                   if ws.state == WS_DONE else "会话再次暂停，等待继续")
+            ),
+        }
+
+    def cancel_write(self, session_id: str | None = None, name: str | None = None, reason: str = "user-cancel") -> dict[str, Any]:
+        with self.lock:
+            ws = self._resolve_session_locked(session_id, name)
+            if ws.state in (WS_DONE, WS_CANCELLED):
+                return {
+                    "ok": True,
+                    "op": "WRITE_CANCEL",
+                    "name": ws.name,
+                    "session_id": ws.session_id,
+                    "state": ws.state,
+                    "session": self._session_view(ws),
+                    "message": f"会话已处于 {ws.state}，无需取消",
+                }
+            self._cancel_session_locked(ws, reason)
+            st = os.stat(self._path_for(ws.name))
+            return {
+                "ok": True,
+                "op": "WRITE_CANCEL",
+                "name": ws.name,
+                "session_id": ws.session_id,
+                "state": WS_CANCELLED,
+                "session": self._session_view(ws),
+                "entry": self._entry_dict(ws.name, None, st),
+                "message": f"已取消 {ws.name} 的覆盖写并回滚到写前正文（{ws.old_size} 字节），目录原状不变",
+            }
+
+    def _resolve_session_locked(self, session_id: str | None, name: str | None) -> WriteSession:
+        ws: WriteSession | None = None
+        if session_id:
+            for cand in self.write_sessions.values():
+                if cand.session_id == session_id:
+                    ws = cand
+                    break
+            if ws is None:
+                for cand in self.finished_writes:
+                    if cand.session_id == session_id:
+                        ws = cand
+                        break
+        elif name:
+            name = self._validate_name(name)
+            ws = self.write_sessions.get(name) or next(
+                (w for w in self.finished_writes if w.name == name), None
+            )
+        if ws is None:
+            raise SimHttpError(404, "找不到匹配的覆盖写会话（可能已结束并被回收）", NFS3ERR_NOENT)
+        return ws
+
+    def write_file(self, name: str, content: str | bytes) -> dict[str, Any]:
+        """旧的一次性 WRITE 接口：内部走同一套分段会话语义。
+
+        若该文件已有活动会话，返回 409 JUKEBOX（同一文件覆盖写逐次生效、不交叉）；
+        否则 start 后循环 continue 直到 done，整个过程不长期持有全局锁。
+        """
+        start = self.start_write(name, content)
+        if start["state"] == WS_DONE:
+            return {
+                "ok": True,
+                "op": "WRITE",
+                "name": name,
+                "session_id": start["session_id"],
+                "entry": start["entry"],
+                "dir_version": self.dir_version,
+                "message": f"已覆盖写入 {name}（{start['session']['bytes_total']} 字节）；"
+                           "文件内容变、目录项与目录代际不变",
+            }
+        sid = start["session_id"]
+        last = start
+        while True:
+            last = self.continue_write(session_id=sid)
+            if last["state"] == WS_DONE:
+                break
+        return {
+            "ok": True,
+            "op": "WRITE",
+            "name": name,
+            "session_id": sid,
+            "entry": last["entry"],
+            "dir_version": self.dir_version,
+            "message": f"已分段覆盖写入 {name}（{last['session']['bytes_total']} 字节）；"
+                       "文件内容变、目录项与目录代际不变",
+        }
+
+    # ---- RENAME / CREATE / reset 与在写文件的冲突处理 --------------------
+    def rename(
+        self,
+        src: str,
+        dst: str,
+        overwrite: bool = False,
+        on_conflict: str = ON_CONFLICT_BUSY,
+        wait_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        src = self._validate_name(src)
+        dst = self._validate_name(dst)
+        mode = (on_conflict or ON_CONFLICT_BUSY).strip().lower()
+        if mode not in (ON_CONFLICT_BUSY, ON_CONFLICT_WAIT):
+            raise SimHttpError(400, f"on_conflict 只能是 busy 或 wait", NFS3ERR_INVAL)
+        # 等待在锁外完成；忙模式在锁内判定，且任何目录变更之前报错 -> 目录原状不动
+        if mode == ON_CONFLICT_WAIT:
+            self._wait_sessions([src, dst], wait_timeout)
+        with self.lock:
             src_path = self._path_for(src)
             dst_path = self._path_for(dst)
             if not src_path.exists() and not src_path.is_symlink():
                 raise SimHttpError(404, f"改名源 {src!r} 不存在", NFS3ERR_NOENT)
+            if src in self.write_sessions:
+                raise self._busy("改名源正在写入", src)
+            if dst in self.write_sessions:
+                raise self._busy("改名目标正在写入", dst)
             if dst_path.exists() or dst_path.is_symlink():
                 if not overwrite:
                     raise SimHttpError(
@@ -746,6 +1285,8 @@ class NfsSim:
         with self.lock:
             name = self._validate_name(name)
             path = self._path_for(name)
+            if name in self.write_sessions:
+                raise self._busy("新建目标名正在被覆盖写入", name)
             if path.exists() or path.is_symlink():
                 raise SimHttpError(
                     409, f"名字 {name!r} 已存在；新建要求 O_EXCL 语义（请改用写入接口覆盖，或先改名）",
@@ -776,29 +1317,18 @@ class NfsSim:
                 "message": f"已新建 {name}（{st.st_size} 字节，新 inode {st.st_ino}）；目录代际 -> {self.dir_version}",
             }
 
-    def write_file(self, name: str, content: str) -> dict[str, Any]:
+    def reset(self, on_conflict: str = ON_CONFLICT_BUSY, wait_timeout: float | None = None) -> dict[str, Any]:
+        mode = (on_conflict or ON_CONFLICT_BUSY).strip().lower()
+        if mode not in (ON_CONFLICT_BUSY, ON_CONFLICT_WAIT):
+            raise SimHttpError(400, f"on_conflict 只能是 busy 或 wait", NFS3ERR_INVAL)
+        if mode == ON_CONFLICT_WAIT:
+            with self.lock:
+                busy_names = list(self.write_sessions.keys())
+            self._wait_sessions(busy_names, wait_timeout)
         with self.lock:
-            name = self._validate_name(name)
-            path = self._path_for(name)
-            if not path.exists():
-                raise SimHttpError(404, f"写入目标 {name!r} 不存在（新建请用 create）", NFS3ERR_NOENT)
-            data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
-            with open(path, "wb") as fh:
-                fh.write(data)
-            st = os.stat(path)
-            self._append_event("write", f"覆盖写入 {name}（{st.st_size} 字节，inode {st.st_ino} 不变）",
-                               {"name": name, "size": st.st_size, "fileid": st.st_ino})
-            return {
-                "ok": True,
-                "op": "WRITE",
-                "name": name,
-                "entry": self._entry_dict(name, None, st),
-                "dir_version": self.dir_version,
-                "message": f"已覆盖写入 {name}（{st.st_size} 字节）；文件内容变、目录项不变，目录代际不变",
-            }
-
-    def reset(self) -> dict[str, Any]:
-        with self.lock:
+            if self.write_sessions:
+                name = next(iter(self.write_sessions))
+                raise self._busy("重置需要移除正在写入的文件", name)
             removed: list[str] = []
             for child in list(self.export_dir.iterdir()):
                 if child.is_dir() and not child.is_symlink():

@@ -32,7 +32,9 @@ HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=5 \
     CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status==200 else 1)"
 
 ENTRYPOINT ["/usr/local/bin/nfs-drill-entrypoint.sh"]
-# 单 worker + 多线程：快照游标在进程内存中；多 worker 会导致快照互不共享。
-CMD ["gunicorn", "-w", "1", "--threads", "4", "--worker-class", "gthread", \
+# 单 worker + 多线程：快照游标与分段写会话都在进程内存中；多 worker 会导致状态不共享。
+# 8 线程保证分段写暂停期间，wait 型 READ / wait 型 rename 等阻塞请求占用线程时，
+# 其他文件的 READ/WRITE 与页面轮询仍有空闲线程即时处理。
+CMD ["gunicorn", "-w", "1", "--threads", "8", "--worker-class", "gthread", \
      "-b", "0.0.0.0:8000", "--timeout", "60", "--access-logfile", "-", \
      "--error-logfile", "-", "wsgi:app"]

@@ -126,6 +126,19 @@ tr.row-bad-cookie { background: rgba(255,107,107,.12) !important; }
 .op-form { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px 4px; margin-bottom: 12px; background: rgba(12,17,29,.45); }
 .op-form h3 { margin-top: 4px; }
 .scenario-box { border: 1px solid #3a4d7a; border-radius: 10px; padding: 10px 12px; background: linear-gradient(180deg, rgba(91,140,255,.10), rgba(91,140,255,.03)); margin-top: 6px; }
+.write-drill-box { border-color: #6b4f9e; background: linear-gradient(180deg, rgba(185,140,255,.10), rgba(185,140,255,.03)); }
+
+/* 分段覆盖写进度 */
+.write-progress { margin: 8px 0 6px; }
+.wp-bar { height: 10px; border-radius: 20px; background: #0c111d; border: 1px solid var(--line); overflow: hidden; }
+.wp-fill { height: 100%; width: 0; background: linear-gradient(90deg, #5b8cff, #38d39f); transition: width .25s; }
+.wp-fill.done { background: linear-gradient(90deg, #2fbf8f, #38d39f); }
+.wp-fill.cancelled { background: linear-gradient(90deg, #e0a44e, #ff6b6b); }
+.wp-text { color: var(--muted); font-size: 12px; margin-top: 5px; font-family: var(--mono); word-break: break-all; }
+.wp-badge { font-family: var(--mono); font-size: 10.5px; padding: 2px 8px; border-radius: 20px; border: 1px solid var(--line); background: #0c111d; color: #c9b6ff; white-space: nowrap; }
+.wp-badge.paused { border-color: #b98cff; color: #d3bcff; }
+.wp-badge.writing { border-color: var(--warn); color: var(--warn); }
+.snap-chip { border-color: #b98cff !important; color: #d3bcff !important; }
 
 .timeline { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; max-height: 520px; overflow: auto; }
 .tl-step { border: 1px solid var(--line); border-left-width: 4px; border-radius: 8px; padding: 8px 10px; background: var(--panel-2); font-size: 12.5px; }

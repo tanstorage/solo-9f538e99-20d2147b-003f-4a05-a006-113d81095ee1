@@ -112,13 +112,23 @@ def register_routes(app: Flask) -> None:
             fh = request.args.get("fh", "")
             offset = request.args.get("offset", 0)
             count = request.args.get("count")
+            on_write = request.args.get("on_write", "wait")
+            wait_timeout = request.args.get("wait_timeout")
         else:
             b = _body()
             fh = b.get("fh", "")
             offset = b.get("offset", 0)
             count = b.get("count")
+            on_write = b.get("on_write", "wait")
+            wait_timeout = b.get("wait_timeout")
         try:
-            return jsonify({"ok": True, **sim.read_by_fh(fh, offset=offset or 0, count=count)})
+            return jsonify({"ok": True, **sim.read_by_fh(
+                fh,
+                offset=offset or 0,
+                count=count,
+                on_write=on_write,
+                wait_timeout=wait_timeout,
+            )})
         except NfsError as exc:
             return jsonify(
                 {
@@ -141,6 +151,8 @@ def register_routes(app: Flask) -> None:
                 b.get("src", ""),
                 b.get("dst", ""),
                 overwrite=bool(b.get("overwrite", False)),
+                on_conflict=b.get("on_conflict", "busy"),
+                wait_timeout=b.get("wait_timeout"),
             )
             return jsonify(result)
         except SimHttpError as exc:
@@ -151,6 +163,41 @@ def register_routes(app: Flask) -> None:
         b = _body()
         try:
             result = sim.create_file(b.get("name", ""), b.get("content", ""))
+            return jsonify(result)
+        except SimHttpError as exc:
+            return jsonify({"ok": False, "error": str(exc), "nfs_status": exc.nfs_status}), exc.http_status
+
+    @app.post("/api/ops/write/start")
+    def api_write_start():
+        b = _body()
+        try:
+            result = sim.start_write(
+                b.get("name", ""),
+                b.get("content", ""),
+                chunk_size=b.get("chunk_size"),
+            )
+            return jsonify(result)
+        except SimHttpError as exc:
+            return jsonify({"ok": False, "error": str(exc), "nfs_status": exc.nfs_status}), exc.http_status
+
+    @app.post("/api/ops/write/continue")
+    def api_write_continue():
+        b = _body()
+        try:
+            result = sim.continue_write(session_id=b.get("session_id"), name=b.get("name"))
+            return jsonify(result)
+        except SimHttpError as exc:
+            return jsonify({"ok": False, "error": str(exc), "nfs_status": exc.nfs_status}), exc.http_status
+
+    @app.post("/api/ops/write/cancel")
+    def api_write_cancel():
+        b = _body()
+        try:
+            result = sim.cancel_write(
+                session_id=b.get("session_id"),
+                name=b.get("name"),
+                reason=b.get("reason", "user-cancel"),
+            )
             return jsonify(result)
         except SimHttpError as exc:
             return jsonify({"ok": False, "error": str(exc), "nfs_status": exc.nfs_status}), exc.http_status
@@ -166,7 +213,14 @@ def register_routes(app: Flask) -> None:
 
     @app.post("/api/reset")
     def api_reset():
-        return jsonify(sim.reset())
+        b = _body()
+        try:
+            return jsonify(sim.reset(
+                on_conflict=b.get("on_conflict", "busy"),
+                wait_timeout=b.get("wait_timeout"),
+            ))
+        except SimHttpError as exc:
+            return jsonify({"ok": False, "error": str(exc), "nfs_status": exc.nfs_status}), exc.http_status
 
     @app.get("/api/events")
     def api_events():

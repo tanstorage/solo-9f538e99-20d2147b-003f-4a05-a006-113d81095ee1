@@ -102,7 +102,16 @@
         <input id="rename-dst" value="0-b" required>
         <button class="btn warn" type="submit">执行改名</button>
       </div>
-      <p class="hint">rename 只改目录项：inode、fileid、文件句柄不变，目录代际 +1。</p>
+      <div class="form-row">
+        <label class="inline">涉及在写文件时
+          <select id="rename-conflict">
+            <option value="busy" selected>报忙（JUKEBOX，目录原状不动）</option>
+            <option value="wait">等写完再改名</option>
+          </select>
+        </label>
+      </div>
+      <p class="hint">rename 只改目录项：inode、fileid、文件句柄不变，目录代际 +1。
+        若源或被覆盖目标正在分段写入，按上面的策略报忙或排队。</p>
     </form>
 
     <form id="form-create" class="op-form">
@@ -116,16 +125,52 @@
     </form>
 
     <form id="form-write" class="op-form">
-      <h3>覆盖写入已有文件 WRITE（同 inode）</h3>
+      <h3>分段覆盖写入 WRITE（同 inode，可暂停/继续）</h3>
       <div class="form-row">
         <input id="write-name" value="a" required>
-        <button class="btn" type="submit">覆盖写入</button>
+        <label class="inline">每段字节
+          <select id="write-chunk">
+            <option value="128">128</option>
+            <option value="256" selected>256（默认）</option>
+            <option value="512">512</option>
+          </select>
+        </label>
+        <button class="btn primary" type="submit">① 开始覆盖写（写首段后暂停）</button>
       </div>
-      <textarea id="write-content" rows="2" placeholder="写入内容（UTF-8）"></textarea>
+      <textarea id="write-content" rows="6" placeholder="写入内容（UTF-8）"></textarea>
+      <div class="form-row">
+        <button class="btn success" id="btn-write-continue" type="button" disabled>② 继续写入一段</button>
+        <button class="btn warn" id="btn-write-cancel" type="button" disabled>取消并回滚</button>
+        <button class="btn ghost" id="btn-write-oneshot" type="button">旧接口：一次性 WRITE</button>
+      </div>
+      <div class="write-progress" id="write-progress">
+        <div class="wp-bar"><div class="wp-fill" id="wp-fill"></div></div>
+        <div class="wp-text" id="wp-text">尚无活动写会话。</div>
+      </div>
+      <p class="hint">开始后服务端先截断并写完首段、会话进入 <code>paused</code>；暂停期间其他文件的
+        READ/WRITE 立即完成。同一文件同时只允许一个覆盖写会话，后来者收到
+        <code>NFS3ERR_JUKEBOX(10008)</code> 文件忙。</p>
     </form>
 
     <div class="form-row">
+      <label class="inline">重置遇在写文件
+        <select id="reset-conflict">
+          <option value="busy" selected>报忙（JUKEBOX，保留目录原状）</option>
+          <option value="wait">等全部写完再重置</option>
+        </select>
+      </label>
       <button class="btn danger" id="btn-reset">↺ 重置为 a/b/c/d 样例</button>
+    </div>
+
+    <div class="scenario-box write-drill-box">
+      <h3>🧪 WRITE 并发自测（暂停期间读写 + 目录冲突，全自动）</h3>
+      <p class="hint">重置样例 → 对 a 开始分段覆盖写并停在暂停点 → 并行验证其他文件 READ/WRITE、
+        本文件快照读/范围读/等待读、同文件二次写报忙、改名与重置报忙且目录不变 → 继续写完 →
+        旧句柄读到新正文。全部断言在页面时间线输出 ✓/✗。</p>
+      <div class="form-row">
+        <button class="btn primary" id="btn-run-write-drill">运行 WRITE 并发自测</button>
+      </div>
+      <div id="write-timeline" class="timeline"></div>
     </div>
 
     <div class="scenario-box">
@@ -145,8 +190,19 @@
       <input id="read-fh" placeholder="粘贴 nfs_fh3 hex，或点击上表「读正文」">
       <button class="btn primary" id="btn-read-fh">READ</button>
     </div>
+    <div class="form-row">
+      <label class="inline">offset <input id="read-offset" type="number" min="0" value="0" style="width:90px"></label>
+      <label class="inline">count <input id="read-count" type="number" min="0" placeholder="默认全读" style="width:110px"></label>
+      <label class="inline">命中在写文件
+        <select id="read-on-write">
+          <option value="wait" selected>wait：等写完读新正文</option>
+          <option value="snapshot">snapshot：立刻读写前内容/属性</option>
+        </select>
+      </label>
+    </div>
     <div id="reader-result" class="reader">
-      <p class="hint">读取成功后会显示句柄解析到的<strong>当前目录名</strong>与正文——旧 b 句柄应解析到 <code>0-b</code> 并返回原始正文。</p>
+      <p class="hint">读取成功后会显示句柄解析到的<strong>当前目录名</strong>与正文——旧 b 句柄应解析到 <code>0-b</code> 并返回原始正文。
+        文件正在分段覆盖写时，<code>snapshot</code> 模式立即返回写前快照（支持范围），<code>wait</code> 模式等会话结束。</p>
     </div>
   </section>
 
@@ -158,8 +214,8 @@
       <div>
         <h3>当前目录项（文件名字典序）</h3>
         <table class="mini-table">
-          <thead><tr><th>name</th><th>fileid</th><th>cookie</th><th>size</th></tr></thead>
-          <tbody id="live-body"><tr><td colspan="4" class="placeholder">加载中…</td></tr></tbody>
+          <thead><tr><th>name</th><th>fileid</th><th>cookie</th><th>size</th><th>写入状态</th></tr></thead>
+          <tbody id="live-body"><tr><td colspan="5" class="placeholder">加载中…</td></tr></tbody>
         </table>
       </div>
       <div>

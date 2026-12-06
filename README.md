@@ -16,6 +16,10 @@
     同一版原列表，第二页返回 `[c, d]` 并 EOF，完整扫描仍是 `[a, b, c, d]`；
 - 无论哪种策略，凭首页捕获的 **b 旧句柄 READ** 都解析到改名后的 `0-b`，
   读到改名前的原始正文；新建的 `b` 是全新 inode / 全新句柄 / 新正文。
+- **大文件覆盖写并发优化**：WRITE 拆成“写首段后暂停、逐段继续”的分段会话，
+  暂停期间其他文件的 READ/WRITE 不被阻塞；同文件覆盖逐次生效（忙则
+  `NFS3ERR_JUKEBOX`），在写文件的 READ 可等写完或读写前快照，改名/重置涉及
+  在写文件时报忙且目录原状不变或排队等待，写完后旧句柄读到新正文。
 
 > 这是**语义演练台**，不是真正的 NFS 服务器（不监听 2049、无 RPC/XDR）。
 > 实现细节与边界见 [`docs/实现说明.md`](docs/实现说明.md)；
@@ -94,12 +98,15 @@ python3 scripts/run_scenario.py
 | --- | --- | --- |
 | `POST /api/nfs/readdirplus` | READDIRPLUS(18) | 入参 `{cookie, cookieverf, page_size, policy, dir_fh}`；返回 `status/status_name/cookieverf/entries/eof/next_cookie`；NFS 级错误（如 10003）HTTP 仍为 200，体现在 `status` |
 | `POST /api/nfs/lookup` | LOOKUP(3) | `{name}` → 当前名字的 `{fileid, fh, attributes}` |
-| `POST /api/nfs/read` | READ(6) | `{fh, offset?, count?}` → `resolved_name/text_utf8/data_b64/size/eof` |
-| `POST /api/ops/rename` | RENAME | `{src,dst,overwrite?}`，返回 `handle_unchanged` |
-| `POST /api/ops/create` | CREATE（O_EXCL） | `{name,content}`，重名返回 409 / NFS3ERR_EXIST |
-| `POST /api/ops/write` | WRITE | 覆盖已存在文件（同 inode，不动目录代际） |
-| `POST /api/reset` | — | 清空导出目录并重新播种 a/b/c/d，清空快照，代际单调递增 |
-| `GET /api/state` | — | 当前目录项、代际、verifier、快照列表、事件流 |
+| `POST /api/nfs/read` | READ(6) | `{fh, offset?, count?, on_write?, wait_timeout?}` → `resolved_name/text_utf8/data_b64/size/eof`；命中在写文件时 `on_write=wait`（默认，等写完读新正文，超时 JUKEBOX）或 `snapshot`（立刻读写前内容/属性，支持范围） |
+| `POST /api/ops/rename` | RENAME | `{src,dst,overwrite?,on_conflict?,wait_timeout?}`，返回 `handle_unchanged`；源/目标在写时 `on_conflict=busy` 报 JUKEBOX 且目录原状不动，或 `wait` 排队 |
+| `POST /api/ops/create` | CREATE（O_EXCL） | `{name,content}`，重名返回 409 / NFS3ERR_EXIST；名字正在被覆盖写时返回 JUKEBOX |
+| `POST /api/ops/write/start` | WRITE（分段） | `{name,content,chunk_size?}` 写首段后 `paused`，小载荷直接 `done`；同文件已有会话返回 409/JUKEBOX |
+| `POST /api/ops/write/continue` | WRITE（分段） | `{session_id? 或 name?}` 续写一段，末段返回 `done` |
+| `POST /api/ops/write/cancel` | WRITE（分段） | 取消会话并把写前正文回滚到同一 inode |
+| `POST /api/ops/write` | WRITE（一次性） | 覆盖已存在文件（同 inode，不动目录代际）；内部走分段会话，遇活动会话报 JUKEBOX |
+| `POST /api/reset` | — | 清空导出目录并重新播种；`on_conflict=busy`（默认）遇在写文件报 JUKEBOX 保留目录，或 `wait` 等写完再重置 |
+| `GET /api/state` | — | 当前目录项（含在写状态）、活动/最近写会话、代际、verifier、快照列表、事件流 |
 | `GET /api/config` / `/api/health` | — | 场景常量、配置与健康检查 |
 
 ## 仓库结构
@@ -114,10 +121,36 @@ python3 scripts/run_scenario.py
 │   └── static/app.js, style.css
 ├── seed/                  # a b c d 四个样例文件（重置/容器首启播种源）
 ├── scripts/run_scenario.py# 零依赖无头双策略实测 + 生成 docs/实测记录.md
+├── scripts/run_write_scenario.py # WRITE 分段覆盖写并发语义实测 + docs/WRITE实测记录.md
 ├── docker/entrypoint.sh   # 容器播种 + 启动 gunicorn
-├── Dockerfile             # python:3.12-slim + gunicorn 单 worker/gthread
+├── Dockerfile             # python:3.12-slim + gunicorn 单 worker/8 gthread
 ├── docker-compose.yml     # 端口 8000 + 命名卷 /data + 健康检查
 ├── requirements.txt
-├── docs/实现说明.md        # 实现、语义映射、核对结果、待补项
-└── docs/实测记录.md        # 由 scripts/run_scenario.py 生成的实测记录
+├── docs/实现说明.md        # 实现、语义映射、并发模型、核对结果、待补项
+├── docs/实测记录.md        # 由 scripts/run_scenario.py 生成的实测记录
+└── docs/WRITE实测记录.md   # 由 scripts/run_write_scenario.py 生成的 WRITE 并发实测
+```
+
+## WRITE 分段覆盖写（并发优化）
+
+旧实现用一把全局锁包住整个覆盖写，归档程序写大文件时同目录其他文件的读写都在
+等。现在覆盖写拆成可暂停/继续的分段会话：
+
+- 在网页「② 分段覆盖写入」选目标文件与每段字节，点 **① 开始覆盖写**：服务端先
+  截断并写完首段，会话进入 `paused`；点 **② 继续写入一段** 逐段落盘，末段写完
+  `done`；也可 **取消并回滚**（恢复写前正文）。
+- **暂停期间**，其他文件的 READ/WRITE 立即完成；同一文件的第二次覆盖写返回
+  `NFS3ERR_JUKEBOX(10008)` 文件忙，保证同文件覆盖逐次生效、不交叉。
+- 对在写文件的 READ：③区选 `wait`（等写完读新正文）或 `snapshot`（立刻返回写前
+  内容与写前属性，支持 offset/count 范围）。
+- 改名（源或被覆盖目标在写）与重置（要移除在写文件）：选 **报忙** 立即返回
+  JUKEBOX 且目录原状不动，或选 **等写完** 排队执行。
+- 覆盖写原地进行（同 inode/句柄、目录代际不变），写完后写入前拿到的旧句柄能读到
+  新正文。右侧 **🧪 WRITE 并发自测** 一键自动跑全部断言并在时间线给出 ✓/✗。
+
+无头实测（仅标准库，34 项断言，退出码 0 为全过）：
+
+```bash
+python3 scripts/run_write_scenario.py
+# 报告写到 docs/WRITE实测记录.md
 ```
